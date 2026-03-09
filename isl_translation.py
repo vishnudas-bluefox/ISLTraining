@@ -21,6 +21,7 @@ Controls:
 
 import os
 import sys
+import time
 import cv2
 import numpy as np
 
@@ -136,76 +137,79 @@ def predict_from_landmarks(all_hand_landmarks, model_bundle, threshold=0.45):
 
 class WordAssembler:
     """
-    Collects per-frame letter predictions and emits confirmed letters/words.
-
-    - A letter is confirmed when it appears for `confirm_frames` consecutive
-      frames (-> 0.7 s at 30 fps).
-    - After confirming a letter, a cooldown prevents the same letter repeating
-      immediately without a real new gesture.
-    - `gap_frames` frames of no detection -> word boundary.
+    Time-based letter confirmation: hold the same gesture for `confirm_secs`
+    (default 3 s) to lock in a character.  A gap of `gap_secs` without any
+    detection finalises the current word.
     """
 
-    def __init__(self, confirm_frames=20, gap_frames=15, letter_cooldown=15):
-        self.confirm_frames  = confirm_frames
-        self.gap_frames      = gap_frames
-        self.letter_cooldown = letter_cooldown
+    def __init__(self, confirm_secs=3.0, gap_secs=1.5, cooldown_secs=1.5):
+        self.confirm_secs  = confirm_secs
+        self.gap_secs      = gap_secs
+        self.cooldown_secs = cooldown_secs
 
-        self._current        = None
-        self._count          = 0
-        self._gap_count      = 0
-        self._last_confirmed = None
-        self._cooldown_left  = 0
+        self._current: str | None        = None
+        self._start_time: float | None   = None
+        self._last_detect_time: float | None = None
+        self._last_confirmed: str | None = None
+        self._cooldown_until: float      = 0.0
 
         self.current_word    = ""
-        self.sentence        = []
+        self.confirmed_chars: list[str] = []
+        self.sentence: list[str] = []
 
     def update(self, letter):
-        """
-        Feed one frame's detected letter (or None).
-        Returns (new_letter_confirmed, new_word_completed).
-        """
+        now = time.time()
         new_letter = None
         new_word   = None
 
-        if self._cooldown_left > 0:
-            self._cooldown_left -= 1
-
         if letter is None:
-            self._gap_count += 1
-            self._current    = None
-            self._count      = 0
-            if self._gap_count >= self.gap_frames and self.current_word:
-                new_word          = self.current_word
+            if (self._last_detect_time
+                    and (now - self._last_detect_time) >= self.gap_secs
+                    and self.current_word):
+                new_word = self.current_word
                 self.sentence.append(self.current_word)
-                self.current_word = ""
+                self.current_word    = ""
+                self.confirmed_chars = []
                 self._last_confirmed = None
-                self._gap_count      = 0
+            self._current    = None
+            self._start_time = None
             return new_letter, new_word
 
-        self._gap_count = 0
-        if letter == self._current:
-            self._count += 1
-        else:
-            self._current = letter
-            self._count   = 1
+        self._last_detect_time = now
 
-        if (self._count == self.confirm_frames
-                and self._cooldown_left == 0
-                and letter != self._last_confirmed):
-            self._last_confirmed  = letter
-            self._cooldown_left   = self.letter_cooldown
-            self.current_word    += letter
-            new_letter            = letter
+        if letter == self._current:
+            elapsed = (now - self._start_time) if self._start_time else 0
+            if (elapsed >= self.confirm_secs
+                    and now >= self._cooldown_until
+                    and letter != self._last_confirmed):
+                self._last_confirmed = letter
+                self._cooldown_until = now + self.cooldown_secs
+                self.current_word   += letter
+                self.confirmed_chars.append(letter)
+                new_letter           = letter
+                self._start_time     = now
+        else:
+            self._current        = letter
+            self._start_time     = now
+            self._last_confirmed = None
 
         return new_letter, new_word
+
+    @property
+    def hold_progress(self) -> float:
+        """0.0 – 1.0 indicating how close to confirming the current letter."""
+        if self._current and self._start_time:
+            return min((time.time() - self._start_time) / self.confirm_secs, 1.0)
+        return 0.0
 
     def flush_word(self):
         if self.current_word:
             self.sentence.append(self.current_word)
-            self.current_word = ""
+            self.current_word    = ""
+            self.confirmed_chars = []
 
     def clear(self):
-        self.__init__(self.confirm_frames, self.gap_frames, self.letter_cooldown)
+        self.__init__(self.confirm_secs, self.gap_secs, self.cooldown_secs)
 
 
 # -> Landmark drawing (no mp.solutions needed) ->
@@ -254,12 +258,12 @@ def run():
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
     print("Camera ready.")
 
-    assembler = WordAssembler(confirm_frames=20, gap_frames=15, letter_cooldown=15)
+    assembler = WordAssembler(confirm_secs=3.0, gap_secs=1.5, cooldown_secs=1.5)
 
     print("\n-- ISL Letter -> Word Translation  (Dense NN) --")
     print("Hold any ISL alphabet sign steady in front of camera.")
-    print("  ~0.7 s hold  ->  letter confirmed")
-    print("  ~0.5 s gap   ->  word completed")
+    print("  3 s hold  ->  letter confirmed")
+    print("  1.5 s gap ->  word completed")
     print("Click a suggestion to accept it.")
     print("Controls:  Q / ESC = quit   C = clear   SPACE = force word break\n")
 
@@ -334,6 +338,26 @@ def run():
             cv2.putText(frame, f"Word:  {assembler.current_word}_",
                         (10, 68),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255, 220, 0), 2)
+
+            progress = assembler.hold_progress
+            if progress > 0 and assembler._current:
+                bar_w, bar_h, bar_x, bar_y = 200, 14, 10, 80
+                cv2.rectangle(frame, (bar_x, bar_y),
+                              (bar_x + bar_w, bar_y + bar_h), (60, 60, 60), -1)
+                fill_w = int(bar_w * progress)
+                bar_col = (0, 255, 0) if progress >= 1.0 else (0, 180, 255)
+                cv2.rectangle(frame, (bar_x, bar_y),
+                              (bar_x + fill_w, bar_y + bar_h), bar_col, -1)
+                secs_left = max(0, assembler.confirm_secs
+                                - (time.time() - assembler._start_time))
+                cv2.putText(frame, f"{secs_left:.1f}s",
+                            (bar_x + bar_w + 8, bar_y + 12),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+
+            if assembler.confirmed_chars:
+                chars_str = " > ".join(assembler.confirmed_chars)
+                cv2.putText(frame, f"Chars: [{chars_str}]", (10, 115),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (180, 255, 180), 2)
 
             sentence_str = " ".join(assembler.sentence)
             if len(sentence_str) > 55:

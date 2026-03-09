@@ -54,7 +54,7 @@ _CONNECTIONS = [
 # ---------------------------------------------------------------------------
 latest_frame: bytes | None = None
 frame_event = asyncio.Event()
-assembler_state: dict = {"detecting": None, "word": "", "sentence": []}
+assembler_state: dict = {"detecting": None, "word": "", "confirmed_chars": [], "hold_progress": 0, "sentence": []}
 
 # ---------------------------------------------------------------------------
 # ML helpers (reused from isl_translation.py)
@@ -105,63 +105,80 @@ def _draw_landmarks(frame, hand_landmarks):
 # ---------------------------------------------------------------------------
 
 class WordAssembler:
-    def __init__(self, confirm_frames=20, gap_frames=15, letter_cooldown=15):
-        self.confirm_frames = confirm_frames
-        self.gap_frames = gap_frames
-        self.letter_cooldown = letter_cooldown
-        self._current = None
-        self._count = 0
-        self._gap_count = 0
-        self._last_confirmed = None
-        self._cooldown_left = 0
+    """
+    Time-based letter confirmation: hold the same gesture for `confirm_secs`
+    (default 3 s) to lock in a character.  A gap of `gap_secs` without any
+    detection finalises the current word.
+    """
+
+    def __init__(self, confirm_secs=3.0, gap_secs=1.5, cooldown_secs=1.5):
+        self.confirm_secs = confirm_secs
+        self.gap_secs = gap_secs
+        self.cooldown_secs = cooldown_secs
+
+        self._current: str | None = None
+        self._start_time: float | None = None
+        self._last_detect_time: float | None = None
+        self._last_confirmed: str | None = None
+        self._cooldown_until: float = 0.0
+
         self.current_word = ""
+        self.confirmed_chars: list[str] = []
         self.sentence: list[str] = []
 
     def update(self, letter):
+        now = time.time()
         new_letter = None
         new_word = None
 
-        if self._cooldown_left > 0:
-            self._cooldown_left -= 1
-
         if letter is None:
-            self._gap_count += 1
-            self._current = None
-            self._count = 0
-            if self._gap_count >= self.gap_frames and self.current_word:
+            if (self._last_detect_time
+                    and (now - self._last_detect_time) >= self.gap_secs
+                    and self.current_word):
                 new_word = self.current_word
                 self.sentence.append(self.current_word)
                 self.current_word = ""
+                self.confirmed_chars = []
                 self._last_confirmed = None
-                self._gap_count = 0
+            self._current = None
+            self._start_time = None
             return new_letter, new_word
 
-        self._gap_count = 0
+        self._last_detect_time = now
+
         if letter == self._current:
-            self._count += 1
+            elapsed = (now - self._start_time) if self._start_time else 0
+            if (elapsed >= self.confirm_secs
+                    and now >= self._cooldown_until
+                    and letter != self._last_confirmed):
+                self._last_confirmed = letter
+                self._cooldown_until = now + self.cooldown_secs
+                self.current_word += letter
+                self.confirmed_chars.append(letter)
+                new_letter = letter
+                self._start_time = now
         else:
             self._current = letter
-            self._count = 1
-
-        if (
-            self._count == self.confirm_frames
-            and self._cooldown_left == 0
-            and letter != self._last_confirmed
-        ):
-            self._last_confirmed = letter
-            self._cooldown_left = self.letter_cooldown
-            self.current_word += letter
-            new_letter = letter
+            self._start_time = now
+            self._last_confirmed = None
 
         return new_letter, new_word
+
+    @property
+    def hold_progress(self) -> float:
+        """0.0 – 1.0 indicating how close to confirming the current letter."""
+        if self._current and self._start_time:
+            return min((time.time() - self._start_time) / self.confirm_secs, 1.0)
+        return 0.0
 
     def flush_word(self):
         if self.current_word:
             self.sentence.append(self.current_word)
             self.current_word = ""
+            self.confirmed_chars = []
 
     def clear(self):
-        self.__init__(self.confirm_frames, self.gap_frames, self.letter_cooldown)
+        self.__init__(self.confirm_secs, self.gap_secs, self.cooldown_secs)
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +267,24 @@ def process_frame(raw_bytes: bytes) -> bytes:
     cv2.putText(frame, f"Word:  {assembler.current_word}_", (10, 68),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255, 220, 0), 2)
 
+    progress = assembler.hold_progress
+    if progress > 0 and assembler._current:
+        bar_w, bar_h, bar_x, bar_y = 200, 14, 10, 80
+        cv2.rectangle(frame, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h),
+                      (60, 60, 60), -1)
+        fill_w = int(bar_w * progress)
+        bar_col = (0, 255, 0) if progress >= 1.0 else (0, 180, 255)
+        cv2.rectangle(frame, (bar_x, bar_y), (bar_x + fill_w, bar_y + bar_h),
+                      bar_col, -1)
+        secs_left = max(0, assembler.confirm_secs - (time.time() - assembler._start_time))
+        cv2.putText(frame, f"{secs_left:.1f}s", (bar_x + bar_w + 8, bar_y + 12),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+
+    if assembler.confirmed_chars:
+        chars_str = " > ".join(assembler.confirmed_chars)
+        cv2.putText(frame, f"Chars: [{chars_str}]", (10, 115),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (180, 255, 180), 2)
+
     sentence_str = " ".join(assembler.sentence)
     if len(sentence_str) > 55:
         sentence_str = "..." + sentence_str[-54:]
@@ -260,7 +295,9 @@ def process_frame(raw_bytes: bytes) -> bytes:
     assembler_state = {
         "detecting": letter_raw,
         "confidence": round(conf_raw, 3),
+        "hold_progress": round(progress, 2),
         "word": assembler.current_word,
+        "confirmed_chars": list(assembler.confirmed_chars),
         "sentence": list(assembler.sentence),
     }
 
@@ -331,11 +368,6 @@ TEST_PAGE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <title>ISL Translation – Live</title>
-<script>
-if (location.hostname !== "localhost" && location.hostname !== "127.0.0.1") {
-  location.replace("http://localhost:" + (location.port || "8000") + location.pathname);
-}
-</script>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body { background: #111; color: #eee; font-family: system-ui, sans-serif;
@@ -346,8 +378,18 @@ if (location.hostname !== "localhost" && location.hostname !== "127.0.0.1") {
            display: flex; flex-direction: column; align-items: center; gap: .6rem; }
   .panel h2 { font-size: .95rem; color: #888; font-weight: 400; }
   video, img { border-radius: 8px; max-width: 640px; width: 100%; }
-  #state { font-family: 'SF Mono', monospace; font-size: .85rem; color: #8f8;
-           background: #0a0a0a; padding: .6rem 1rem; border-radius: 6px; min-width: 300px; }
+  #state { font-family: 'SF Mono', monospace; font-size: .85rem; color: #ccc;
+           background: #0a0a0a; padding: .8rem 1rem; border-radius: 6px; min-width: 340px;
+           line-height: 1.6; }
+  #state b { color: #8f8; }
+  .progress-bar { display: inline-block; width: 160px; height: 10px; background: #333;
+                  border-radius: 5px; overflow: hidden; vertical-align: middle; }
+  .progress-fill { height: 100%; border-radius: 5px; transition: width 0.3s; }
+  .char-list { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 2px; }
+  .char-badge { background: #2a6; color: #fff; padding: 2px 8px; border-radius: 4px;
+                font-size: .8rem; font-weight: 600; }
+  .word-badge { background: #36c; color: #fff; padding: 2px 10px; border-radius: 4px;
+                font-size: .82rem; margin-right: 4px; }
   button { padding: .5rem 1.2rem; border: none; border-radius: 6px; cursor: pointer;
            background: #2a6; color: #fff; font-size: .9rem; }
   button:hover { background: #3b7; }
@@ -437,7 +479,30 @@ async function fetchState() {
   try {
     const r = await fetch("/state");
     const d = await r.json();
-    statusEl.textContent = JSON.stringify(d, null, 2);
+    let h = '';
+    h += `<b>Detecting:</b> ${d.detecting || '—'}`;
+    if (d.confidence) h += `  (${(d.confidence*100).toFixed(0)}%)`;
+    h += '\\n';
+    if (d.hold_progress > 0) {
+      const pct = (d.hold_progress * 100).toFixed(0);
+      const col = d.hold_progress >= 1 ? '#0f0' : '#0bf';
+      h += `<b>Hold:</b> <span class="progress-bar"><span class="progress-fill" style="width:${pct}%;background:${col}"></span></span> ${pct}%\\n`;
+    }
+    h += `<b>Word:</b>  ${d.word || ''}_\\n`;
+    if (d.confirmed_chars && d.confirmed_chars.length) {
+      h += `<b>Chars:</b> <span class="char-list">`;
+      d.confirmed_chars.forEach((c, i) => {
+        if (i > 0) h += ' <span style="color:#666">›</span> ';
+        h += `<span class="char-badge">${c}</span>`;
+      });
+      h += `</span>\\n`;
+    }
+    if (d.sentence && d.sentence.length) {
+      h += `<b>Words:</b> `;
+      d.sentence.forEach(w => { h += `<span class="word-badge">${w}</span>`; });
+      h += '\\n';
+    }
+    statusEl.innerHTML = h;
   } catch {}
 }
 

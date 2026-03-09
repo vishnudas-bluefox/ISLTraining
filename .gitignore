@@ -15,9 +15,9 @@ dataset/
 archive.zip
 
 # Trained model outputs (regenerate with train_model.py)
-isl_model.keras
-label_classes.npy
-isl_landmark_model.pkl
+# isl_model.keras
+# label_classes.npy
+# isl_landmark_model.pkl
 
 # IDE
 .vscode/
